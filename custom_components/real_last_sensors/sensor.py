@@ -2,7 +2,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta
 from homeassistant.components.sensor import SensorEntity
-from homeassistant.const import EntityCategory
+from homeassistant.const import ATTR_RESTORED, EntityCategory
 from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.helpers.event import (
     async_call_later,
@@ -11,7 +11,7 @@ from homeassistant.helpers.event import (
     async_track_state_report_event,
 )
 from homeassistant.helpers.device import async_entity_id_to_device
-from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.helpers.restore_state import RestoredExtraData, RestoreEntity
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.util import dt as dt_util, slugify
@@ -30,6 +30,11 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# How long after a restart (or a reload of the source) an unchanged value is
+# taken for the old one being put back, not for a report from the device.
+# Zigbee2MQTT publishes its cached states 30 s after Home Assistant has started.
+SEEN_SETTLE_TIME = timedelta(seconds=60)
 
 TYPE_LABELS = {
     SENSOR_TYPE_CHANGED: "Last Changed",
@@ -175,6 +180,11 @@ class RealLastSensor(RestoreEntity, SensorEntity):
         self._previous_state = None
         self._unsubs: list = []
 
+        # Last Seen bookkeeping
+        self._seen_state: str | None = None
+        self._ha_starting = False
+        self._settling_until: datetime | None = None
+
         # Last Unavailable bookkeeping
         self._last_available: datetime | None = None
         self._outage_duration: float | None = None
@@ -211,6 +221,13 @@ class RealLastSensor(RestoreEntity, SensorEntity):
             attrs["last_outage_duration_seconds"] = self._outage_duration
         return attrs
 
+    @property
+    def extra_restore_state_data(self):
+        """Save the value last seen, to recognise it after a restart."""
+        if self._sensor_type != SENSOR_TYPE_SEEN:
+            return None
+        return RestoredExtraData({"seen_state": self._seen_state})
+
     async def async_added_to_hass(self):
         await super().async_added_to_hass()
 
@@ -234,6 +251,8 @@ class RealLastSensor(RestoreEntity, SensorEntity):
         elif self._sensor_type == SENSOR_TYPE_UNAVAILABLE:
             self._setup_unavailable_tracking()
         else:
+            if (extra := await self.async_get_last_extra_data()) is not None:
+                self._seen_state = extra.as_dict().get("seen_state")
             self._setup_seen_tracking()
 
         self._sync_device_link()
@@ -296,26 +315,62 @@ class RealLastSensor(RestoreEntity, SensorEntity):
         ]
 
     def _setup_seen_tracking(self):
-        """Track any valid state report (changed or unchanged)."""
+        """Track any valid state report (changed or unchanged).
+
+        When Home Assistant starts, the source's old value is written again:
+        restored by its integration, sent by the MQTT broker as a retained
+        message, or published from a bridge's cache. None of that means the
+        device was seen, and Home Assistant doesn't tell it from a real report.
+        So until things have settled, only a different value counts.
+        """
 
         @callback
-        def _update_timestamp():
+        def _settle() -> None:
+            self._settling_until = dt_util.utcnow() + SEEN_SETTLE_TIME
+
+        @callback
+        def _on_valid_state(value: str) -> None:
+            settling = self._ha_starting or (
+                self._settling_until is not None
+                and dt_util.utcnow() < self._settling_until
+            )
+            # Saved by a version that didn't keep the value: assume it is the same
+            same = self._seen_state is None or self._seen_state == value
+            self._seen_state = value
+            if settling and same and self._attr_native_value is not None:
+                return
             self._attr_native_value = datetime.now().astimezone()
             self.async_write_ha_state()
 
         @callback
         def on_state_change(event):
+            old = event.data.get("old_state")
             new = event.data.get("new_state")
-            if new is None or new.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+            if new is None:
                 return
-            _update_timestamp()
+            if old is None or old.attributes.get(ATTR_RESTORED):
+                # The source's integration has just loaded it
+                _settle()
+            if new.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+                return
+            _on_valid_state(new.state)
 
         @callback
         def on_state_report(event):
             state = self.hass.states.get(event.data["entity_id"])
             if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
                 return
-            _update_timestamp()
+            _on_valid_state(state.state)
+
+        if self.hass.state is not CoreState.running:
+            self._ha_starting = True
+
+            @callback
+            def _on_started(_hass) -> None:
+                self._ha_starting = False
+                _settle()
+
+            self.async_on_remove(async_at_started(self.hass, _on_started))
 
         self._unsubs = [
             async_track_state_change_event(self.hass, [self._source], on_state_change),

@@ -1,0 +1,9 @@
+{
+  "domain": "fake_source",
+  "name": "Fake source",
+  "codeowners": [],
+  "config_flow": true,
+  "documentation": "https://example.com",
+  "iot_class": "local_push",
+  "version": "0.0.1"
+}
