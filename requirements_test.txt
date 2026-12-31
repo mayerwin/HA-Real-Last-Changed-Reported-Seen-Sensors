@@ -1,2 +1,3 @@
 homeassistant
+paho-mqtt
 pytest

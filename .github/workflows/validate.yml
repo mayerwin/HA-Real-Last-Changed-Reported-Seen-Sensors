@@ -32,3 +32,33 @@ jobs:
         uses: hacs/action@d556e736723344f83838d08488c983a15381059a # 22.5.0
         with:
           category: integration
+
+  tests: # Every day against the newest Home Assistant, so a change inside it shows
+    name: Restart tests (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: newest Home Assistant
+            packages: homeassistant
+            python: "3.14"
+          - name: oldest supported, as in hacs.json
+            packages: homeassistant==2025.11.2 pycares<5
+            python: "3.13"
+    steps:
+      - name: Checkout the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Run the tests
+        env:
+          PACKAGES: ${{ matrix.packages }}
+          PYTHON: ${{ matrix.python }}
+        run: |
+          pipx install uv
+          uv tool install --python 3.12 amqtt
+          uv venv --python "$PYTHON" .venv
+          uv pip install --python .venv/bin/python $PACKAGES -r requirements_test.txt
+          export AMQTT="$(uv tool dir --bin)/amqtt"
+          test -x "$AMQTT"
+          .venv/bin/python -m pytest tests

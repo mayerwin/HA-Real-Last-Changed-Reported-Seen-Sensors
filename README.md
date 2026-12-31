@@ -85,7 +85,11 @@ Listens to `EVENT_STATE_CHANGED` and records the timestamp whenever the state va
 ### Last Seen
 Listens to both `EVENT_STATE_CHANGED` and `EVENT_STATE_REPORTED` — these are mutually exclusive events in Home Assistant's state machine. Together they catch every report from an entity, whether the value changed or not. Only valid states (not unknown/unavailable) are considered.
 
-After a restart, the source's old value is usually written again (restored by its integration, a retained MQTT message, Zigbee2MQTT's cache). Home Assistant doesn't tell this from a real report, so until one minute after startup an unchanged value is ignored and Last Seen keeps its time from before the restart. A different value counts at once. The same applies for one minute after the source's integration is reloaded.
+The source's old value is also written when nothing was heard from the device: restored by its integration after a restart, or sent again by the MQTT broker. A different value always counts. An unchanged one is judged by where it comes from:
+
+- **MQTT:** the sensor listens to the source's messages. Each new one counts, even with the same value and without `force_update`. Retained messages don't, so neither a restart nor a reconnection to the broker resets Last Seen. For one minute after either, a message identical to the previous one is ignored as well, because Zigbee2MQTT publishes its cache then; a real message differs, if only by its signal strength.
+- **Polled integrations:** it counts, even at startup, because the value was just fetched. The first value of an entity that can restore its state is the exception.
+- **Anything else:** Home Assistant gives no way to tell, so it is ignored until one minute after startup, or after the source's integration is reloaded.
 
 ### Last Unavailable
 Listens to `EVENT_STATE_CHANGED` and records when the entity dropped to `unavailable`. Two filters keep it from becoming a restart clock:

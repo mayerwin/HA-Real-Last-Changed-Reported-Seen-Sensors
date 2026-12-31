@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.const import ATTR_RESTORED, EntityCategory
 from homeassistant.core import CoreState, HomeAssistant, callback
+from homeassistant.helpers.entity_component import DATA_INSTANCES
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_entity_registry_updated_event,
@@ -13,6 +14,7 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.device import async_entity_id_to_device
 from homeassistant.helpers.restore_state import RestoredExtraData, RestoreEntity
 from homeassistant.helpers.start import async_at_started
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.util import dt as dt_util, slugify
 from homeassistant.const import STATE_UNKNOWN, STATE_UNAVAILABLE, CONF_NAME
@@ -28,12 +30,14 @@ from .const import (
     DEFAULT_UNAVAILABLE_DEBOUNCE,
     DEFAULT_STARTUP_GRACE,
 )
+from .mqtt_reports import MqttReports
 
 _LOGGER = logging.getLogger(__name__)
 
 # How long after a restart (or a reload of the source) an unchanged value is
-# taken for the old one being put back, not for a report from the device.
-# Zigbee2MQTT publishes its cached states 30 s after Home Assistant has started.
+# taken for the old one being put back, not for a report from the device, when
+# nothing tells which it is. Also after a connection to the MQTT broker:
+# Zigbee2MQTT publishes its cached states 30 s later.
 SEEN_SETTLE_TIME = timedelta(seconds=60)
 
 TYPE_LABELS = {
@@ -184,6 +188,8 @@ class RealLastSensor(RestoreEntity, SensorEntity):
         self._seen_state: str | None = None
         self._ha_starting = False
         self._settling_until: datetime | None = None
+        self._heard: datetime | None = None
+        self._mqtt: MqttReports | None = None
 
         # Last Unavailable bookkeeping
         self._last_available: datetime | None = None
@@ -226,7 +232,12 @@ class RealLastSensor(RestoreEntity, SensorEntity):
         """Save the value last seen, to recognise it after a restart."""
         if self._sensor_type != SENSOR_TYPE_SEEN:
             return None
-        return RestoredExtraData({"seen_state": self._seen_state})
+        return RestoredExtraData(
+            {
+                "seen_state": self._seen_state,
+                "mqtt_payloads": self._mqtt.payloads if self._mqtt else {},
+            }
+        )
 
     async def async_added_to_hass(self):
         await super().async_added_to_hass()
@@ -251,9 +262,10 @@ class RealLastSensor(RestoreEntity, SensorEntity):
         elif self._sensor_type == SENSOR_TYPE_UNAVAILABLE:
             self._setup_unavailable_tracking()
         else:
-            if (extra := await self.async_get_last_extra_data()) is not None:
-                self._seen_state = extra.as_dict().get("seen_state")
-            self._setup_seen_tracking()
+            extra = await self.async_get_last_extra_data()
+            saved = extra.as_dict() if extra else {}
+            self._seen_state = saved.get("seen_state")
+            self._setup_seen_tracking(dict(saved.get("mqtt_payloads") or {}))
 
         self._sync_device_link()
         self.async_on_remove(
@@ -314,14 +326,15 @@ class RealLastSensor(RestoreEntity, SensorEntity):
             async_track_state_change_event(self.hass, [self._source], on_state_change),
         ]
 
-    def _setup_seen_tracking(self):
+    def _setup_seen_tracking(self, mqtt_payloads: dict[str, str]):
         """Track any valid state report (changed or unchanged).
 
-        When Home Assistant starts, the source's old value is written again:
-        restored by its integration, sent by the MQTT broker as a retained
-        message, or published from a bridge's cache. None of that means the
-        device was seen, and Home Assistant doesn't tell it from a real report.
-        So until things have settled, only a different value counts.
+        The source's old value is also written again when nothing was heard
+        from the device: restored by its integration at startup, sent by the
+        MQTT broker as a retained message, or published from a bridge's cache.
+        A different value always counts. An unchanged one counts if it comes
+        from a real MQTT message or was just fetched; when nothing tells, it
+        counts once things have settled.
         """
 
         @callback
@@ -329,18 +342,54 @@ class RealLastSensor(RestoreEntity, SensorEntity):
             self._settling_until = dt_util.utcnow() + SEEN_SETTLE_TIME
 
         @callback
-        def _on_valid_state(value: str) -> None:
-            settling = self._ha_starting or (
+        def _is_settling() -> bool:
+            return self._ha_starting or (
                 self._settling_until is not None
                 and dt_util.utcnow() < self._settling_until
             )
+
+        @callback
+        def _stamp(when: datetime) -> None:
+            self._heard = None
+            self._attr_native_value = when
+            self.async_write_ha_state()
+
+        @callback
+        def _on_mqtt_report(when: datetime) -> None:
+            self._heard = when
+            # Once the source has been written, if the message changes it
+            self.hass.loop.call_soon(_stamp_heard)
+
+        @callback
+        def _stamp_heard() -> None:
+            source = self.hass.states.get(self._source)
+            # Otherwise wait for the source to become valid
+            if (
+                self._heard is not None
+                and self._mqtt is not None
+                and source is not None
+                and source.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE)
+            ):
+                self._seen_state = source.state
+                _stamp(self._heard)
+
+        @callback
+        def _on_valid_state(value: str, just_loaded: bool = False) -> None:
+            entity = self._source_entity()
+            if self._mqtt.async_sync(entity):
+                counts = False
+            elif self._is_polled(entity):
+                # One that can restore its state may do so in its first write
+                counts = not (just_loaded and isinstance(entity, RestoreEntity))
+            else:
+                counts = not _is_settling()
             # Saved by a version that didn't keep the value: assume it is the same
             same = self._seen_state is None or self._seen_state == value
             self._seen_state = value
-            if settling and same and self._attr_native_value is not None:
-                return
-            self._attr_native_value = datetime.now().astimezone()
-            self.async_write_ha_state()
+            if self._heard is not None:
+                _stamp(self._heard)
+            elif counts or not same or self._attr_native_value is None:
+                _stamp(dt_util.utcnow())
 
         @callback
         def on_state_change(event):
@@ -348,12 +397,13 @@ class RealLastSensor(RestoreEntity, SensorEntity):
             new = event.data.get("new_state")
             if new is None:
                 return
-            if old is None or old.attributes.get(ATTR_RESTORED):
-                # The source's integration has just loaded it
+            just_loaded = old is None or bool(old.attributes.get(ATTR_RESTORED))
+            if just_loaded:
                 _settle()
             if new.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+                self._mqtt.async_sync(self._source_entity())
                 return
-            _on_valid_state(new.state)
+            _on_valid_state(new.state, just_loaded)
 
         @callback
         def on_state_report(event):
@@ -361,6 +411,16 @@ class RealLastSensor(RestoreEntity, SensorEntity):
             if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
                 return
             _on_valid_state(state.state)
+
+        self._mqtt = MqttReports(
+            self.hass,
+            self._source,
+            mqtt_payloads,
+            _on_mqtt_report,
+            _settle,
+            _is_settling,
+        )
+        self._mqtt.async_sync(self._source_entity())
 
         if self.hass.state is not CoreState.running:
             self._ha_starting = True
@@ -375,7 +435,25 @@ class RealLastSensor(RestoreEntity, SensorEntity):
         self._unsubs = [
             async_track_state_change_event(self.hass, [self._source], on_state_change),
             async_track_state_report_event(self.hass, [self._source], on_state_report),
+            self._mqtt.async_stop,
         ]
+
+    def _source_entity(self):
+        """Return the source's entity object, if it is loaded."""
+        component = self.hass.data.get(DATA_INSTANCES, {}).get(
+            self._source.split(".", 1)[0]
+        )
+        return component.get_entity(self._source) if component else None
+
+    @staticmethod
+    def _is_polled(entity) -> bool:
+        if entity is None:
+            return False
+        coordinator = getattr(entity, "coordinator", None)
+        return entity.should_poll or (
+            isinstance(coordinator, DataUpdateCoordinator)
+            and coordinator.update_interval is not None
+        )
 
     def _setup_unavailable_tracking(self):
         """Track when the source last dropped to unavailable.
@@ -528,6 +606,7 @@ class RealLastSensor(RestoreEntity, SensorEntity):
         ]
 
     async def async_will_remove_from_hass(self):
+        self._heard = None
         if self._cancel_debounce is not None:
             self._cancel_debounce()
             self._cancel_debounce = None
